@@ -3,7 +3,6 @@
 /compare            export-ignore
 /examples           export-ignore
 /Dockerfile         export-ignore
-/bench.Dockerfile   export-ignore
 /tests/run.php      export-ignore
 /tests/bench.php    export-ignore
 /tests/zts-threads.php export-ignore

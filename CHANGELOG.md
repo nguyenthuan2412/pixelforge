@@ -23,8 +23,8 @@ First stable release. The PHP API is the same as 0.1.3 and is now covered by sem
 - `Image::create()` with `noise` but no `type` throws instead of silently creating a plain canvas.
 - macOS: Homebrew's `pie` runs on its own PHP (`php@8.5`) while `brew install php` is now 8.6, so PIE installed
   pixelforge into the wrong PHP. The README passes `--with-php-config` for the PHP you actually use.
-- README: `apt update` before installing, a note for machines with their own PHP build (GitHub Codespaces), and
-  troubleshooting for PIE's `Token (hidden):` prompt and for "installed but not present".
+- README rewritten: shorter install steps (PIE installs straight from Packagist, no `pie repository:add`),
+  production tuning, FAQ, and troubleshooting for PIE's `Token (hidden):` prompt and "installed but not present".
 - New test: lower `quality` gives smaller JPEG/WebP/AVIF/HEIF output, so a quality option that is ignored fails the
   build.
 - CI: PHP 8.1 to 8.6 on Linux (system libvips and sharp's libvips), PHP 8.6 on macOS, ZTS on PHP 8.1 and 8.6.

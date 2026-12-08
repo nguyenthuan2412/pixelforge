@@ -1,15 +1,17 @@
 # syntax=docker/dockerfile:1
-# pixelforge: libvips image processing extension for PHP (TypePHP-generated C++, built with phpize).
+# pixelforge: libvips image processing extension for PHP (C++ on the Zend API, built with phpize).
 #
 #   docker build -t pixelforge .                                  # sharp's prebuilt libvips (fastest, default)
 #   docker build --build-arg VIPS_FLAVOR=source -t pixelforge .   # libvips from source + Debian libs (adds JPEG XL)
 #   docker build --build-arg PHP_VARIANT=fpm -t pixelforge:fpm .
 #   docker build --build-arg PHP_VERSION=8.4 -t pixelforge:8.4 .
+#   docker build --build-arg PHP_VERSION=8.1 --build-arg PHP_BUILD=zts --build-arg PHP_VARIANT=zts -t pixelforge:8.1-zts .
 #   docker build --target artifacts -o out .                      # pixelforge.so + libvips
-#   docker build --target generated -o . .                        # regenerate generated/ + deps/phpx (scripts/generate.sh)
 ARG PHP_VERSION=8.5
 ARG DEBIAN=trixie
-# cli | fpm (both share the NTS ABI of the build stage)
+# Image used to compile: cli (NTS on PHP <= 8.5, ZTS on the php:8.6 images) or zts (thread-safe PHP 8.1 - 8.5)
+ARG PHP_BUILD=cli
+# Runtime image: cli | fpm share the ABI of the cli build; use zts with PHP_BUILD=zts
 ARG PHP_VARIANT=cli
 # prebuilt | source
 ARG VIPS_FLAVOR=prebuilt
@@ -18,7 +20,7 @@ ARG VIPS_FLAVOR=prebuilt
 # Same binary Node's sharp 0.35.5 ships: libvips 8.18.7 statically linked with mozjpeg, zlib-ng,
 # libpng 1.6.58, libwebp 1.6, libheif 1.23.5 + aom 3.15, highway 1.4, lcms 2.19, cgif, imagequant,
 # librsvg, pango/cairo (text), libarchive (zip tiles), libuhdr. Single .so, depends on libc only.
-FROM php:${PHP_VERSION}-cli-${DEBIAN} AS vips-prebuilt
+FROM php:${PHP_VERSION}-${PHP_BUILD}-${DEBIAN} AS vips-prebuilt
 ARG TARGETARCH
 ARG PIXELFORGE_LIBVIPS=1.3.4
 ARG SHA_DEV=s1VIq6p83pWGi1hk7VLdfRiI6DUolGYqbpCNu4zdEIbKjlbdR9zHFpIiY6wQtnbn5jSfu9+E/PSC26tkONer2Q==
@@ -52,7 +54,7 @@ RUN set -eux; \
 ENV PKG_CONFIG_PATH=/opt/vips/lib/pkgconfig
 
 # ---------------------------------------------------------------- libvips: from source (Debian libs)
-FROM php:${PHP_VERSION}-cli-${DEBIAN} AS vips-source
+FROM php:${PHP_VERSION}-${PHP_BUILD}-${DEBIAN} AS vips-source
 ARG VIPS_VERSION=8.18.7
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential meson ninja-build pkg-config ca-certificates curl xz-utils \
@@ -77,40 +79,13 @@ ENV PKG_CONFIG_PATH=/opt/vips/lib/pkgconfig
 
 FROM vips-${VIPS_FLAVOR} AS vips
 
-# ---------------------------------------------------------------- TypePHP toolchain (code generation only)
-FROM php:8.5-cli-${DEBIAN} AS typephp
-ARG TYPEPHP_REF=cddd025baa369b54937a5472ce0d94f467475dae
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential cmake git unzip ca-certificates libgmp-dev libmpfr-dev \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
-RUN git clone https://github.com/swoole/typephp.git /opt/typephp \
-    && cd /opt/typephp && git checkout ${TYPEPHP_REF} \
-    && composer install --no-dev --no-interaction --prefer-dist \
-    && cd vendor/swoole/phpx \
-    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -Dphp_dir=/usr/local \
-    && cmake --build build --parallel "$(nproc)" --target phpx
-ENV PATH=/opt/typephp/bin:$PATH
-
-FROM typephp AS generate
-ARG TYPEPHP_REF
-COPY project.yml /src/pixelforge/project.yml
-COPY src /src/pixelforge/src
-COPY scripts/assemble-generated.sh /usr/local/bin/assemble-generated.sh
-RUN assemble-generated.sh /opt/typephp /src/pixelforge /out "${TYPEPHP_REF}"
-
-FROM scratch AS generated
-COPY --from=generate /out/ /
-
 # ---------------------------------------------------------------- build with phpize (exactly what PECL/PIE do)
 FROM vips AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential autoconf pkg-config libgmp-dev libmpfr-dev \
+      build-essential autoconf pkg-config \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src/pixelforge
 COPY config.m4 ./
-COPY generated generated
-COPY deps deps
 COPY src src
 RUN phpize && ./configure --with-pixelforge-vips=/opt/vips && make -j"$(nproc)" \
     && mkdir -p /out/lib && cp modules/pixelforge.so /out/ \

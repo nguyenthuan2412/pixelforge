@@ -13,7 +13,12 @@
  *    CPUs for large ones), respecting cgroup CPU quotas.
  *  - libvips operation cache disabled by default (lowest RSS for php-fpm).
  */
-#include <phpx.h>
+#include "php_values.h"
+#include "pixelforge_core.h"
+
+extern "C" {
+#include "zend_exceptions.h"
+}
 // libvips' C++ classes (VError, VImage...) must keep default visibility even though the
 // extension is built with -fvisibility=hidden: otherwise typeinfo differs between this .so
 // and libvips-cpp, and `catch (const vips::VError &)` silently misses on macOS (libc++).
@@ -25,30 +30,36 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
 
-using namespace php;
 using vips::VError;
 using vips::VImage;
 
 namespace pixelforge {
 
-static const char *kExceptionClass = "PixelForge\\PixelForgeException";
-
 // ================================================================ init / threads
-static bool g_inited = false;
-static int g_userThreads = 0;  // 0 = automatic
+// Process-wide state. Under ZTS several PHP threads share it: init runs once, the setting that can change at
+// runtime is atomic, and the rest is only written inside the one-time init.
+static std::once_flag g_initOnce;
+static std::atomic<int> g_userThreads{0};  // 0 = automatic
 static int g_maxThreads = 1;
 static bool g_trim = true;  // return freed memory to the OS after each output (glibc)
 static double g_autoThreshold = 3.0e6;  // pixels: below this a single thread is fastest
+
+static int configuredThreads() {
+    int u = g_userThreads.load();
+    return u > 0 ? u : g_maxThreads;
+}
 
 static void silentLog(const gchar *, GLogLevelFlags, const gchar *, gpointer) {}
 
@@ -71,8 +82,7 @@ static int cgroupCpus() {
     return cores;
 }
 
-static void ensureInit() {
-    if (g_inited) return;
+static void initOnce() {
     if (VIPS_INIT("pixelforge")) throw VError("libvips initialisation failed");
     vips_cache_set_max(0);
     vips_cache_set_max_mem(0);
@@ -85,8 +95,11 @@ static void ensureInit() {
     if (const char *c = getenv("PIXELFORGE_CONCURRENCY")) g_userThreads = std::max(0, atoi(c));
     if (const char *t = getenv("PIXELFORGE_AUTO_THREADS_MP")) g_autoThreshold = atof(t) * 1e6;
     if (const char *t = getenv("PIXELFORGE_TRIM")) g_trim = atoi(t) != 0;
-    vips_concurrency_set(g_userThreads > 0 ? g_userThreads : g_maxThreads);
-    g_inited = true;
+    vips_concurrency_set(configuredThreads());
+}
+
+static void ensureInit() {
+    std::call_once(g_initOnce, initOnce);  // an exception leaves the flag unset, so the next call retries
 }
 
 /** glibc keeps freed memory in per-thread arenas; hand it back so long-lived workers stay small. */
@@ -101,7 +114,14 @@ struct TrimGuard {
 };
 
 static void chooseThreads(double workPixels) {
-    int n = g_userThreads > 0 ? g_userThreads : (workPixels <= g_autoThreshold ? 1 : g_maxThreads);
+#ifdef ZTS
+    // libvips concurrency is one process-wide value: switching it per pipeline would let one PHP thread change
+    // another's running job, so ZTS keeps the configured value (PixelForge::concurrency() / PIXELFORGE_CONCURRENCY).
+    (void) workPixels;
+    return;
+#endif
+    int u = g_userThreads.load();
+    int n = u > 0 ? u : (workPixels <= g_autoThreshold ? 1 : g_maxThreads);
     if (vips_concurrency_get() != n) vips_concurrency_set(n);
 }
 
@@ -398,7 +418,7 @@ struct TileSpec {
     std::vector<double> background{255, 255, 255, 255};
 };
 
-class ImageBox : public Box {
+class ImageBox {
   public:
     std::shared_ptr<Source> src;
     std::vector<Step> steps;
@@ -414,7 +434,9 @@ class ImageBox : public Box {
 // ================================================================ loading
 static bool hasArgument(const std::string &op, const char *name) {
     static std::map<std::string, bool> cache;
+    static std::mutex lock;
     std::string key = op + "/" + name;
+    std::lock_guard<std::mutex> guard(lock);
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
     bool found = false;
@@ -1105,8 +1127,8 @@ static Array encode(ImageBox &b, const std::string &forced) {
     return result;
 }
 
-static ImageBox *box(Variant &h) {
-    return h.toBox<ImageBox>();
+static ImageBox *box(ImageBox *h) {
+    return h;
 }
 
 static Step generic(std::function<VImage(VImage)> fn, bool random = false) {
@@ -1120,7 +1142,7 @@ static void fail(const std::exception &e) {
     std::string msg = e.what();
     while (!msg.empty() && (msg.back() == '\n' || msg.back() == ' ')) msg.pop_back();
     vips_error_clear();
-    throwException(String(kExceptionClass), msg.c_str());
+    zend_throw_exception(pf_exception_ce, msg.c_str(), 0);
 }
 
 static std::shared_ptr<ImageBox> snapshot(const ImageBox *o) {
@@ -1167,10 +1189,14 @@ static VipsBandFormat parseDepth(const std::string &d) {
     return true;                                                                                                       \
     PIXELFORGE_CATCH(false)
 
-static Variant newBox(std::shared_ptr<Source> src) {
+static ImageBox *newBox(std::shared_ptr<Source> src) {
     auto b = new ImageBox();
     b->src = std::move(src);
-    return {b};
+    return b;
+}
+
+void pf_box_free(ImageBox *b) {
+    delete b;
 }
 
 }  // namespace pixelforge
@@ -1192,17 +1218,17 @@ static std::shared_ptr<Source> inputSource(String failOn, Int limitPixels, Bool 
     return s;
 }
 
-Variant php_pixelforge_from_file(String path, String failOn, Int limitPixels, Bool autoOrient, Int pages, Int page,
+ImageBox *php_pixelforge_from_file(String path, String failOn, Int limitPixels, Bool autoOrient, Int pages, Int page,
                             Float density, Bool unlimited, Bool ignoreIcc) {
     PIXELFORGE_TRY ensureInit();
     auto s = inputSource(failOn, limitPixels, autoOrient, pages, page, density, unlimited, ignoreIcc);
     s->kind = Source::File;
     s->path = str(path);
     return newBox(s);
-    PIXELFORGE_CATCH({})
+    PIXELFORGE_CATCH(nullptr)
 }
 
-Variant php_pixelforge_from_buffer(String data, String failOn, Int limitPixels, Bool autoOrient, Int pages, Int page,
+ImageBox *php_pixelforge_from_buffer(String data, String failOn, Int limitPixels, Bool autoOrient, Int pages, Int page,
                               Float density, Bool unlimited, Bool ignoreIcc) {
     PIXELFORGE_TRY ensureInit();
     if (data.length() == 0) throw VError("Input buffer is empty");
@@ -1210,7 +1236,7 @@ Variant php_pixelforge_from_buffer(String data, String failOn, Int limitPixels, 
     s->kind = Source::Buffer;
     s->buf = data;
     return newBox(s);
-    PIXELFORGE_CATCH({})
+    PIXELFORGE_CATCH(nullptr)
 }
 
 Bool php_pixelforge_is_image(String data) {
@@ -1222,7 +1248,7 @@ Bool php_pixelforge_is_image(String data) {
     PIXELFORGE_CATCH(false)
 }
 
-Variant php_pixelforge_from_raw(String data, Int width, Int height, Int channels, String depth, Bool premultiplied,
+ImageBox *php_pixelforge_from_raw(String data, Int width, Int height, Int channels, String depth, Bool premultiplied,
                                Int limitPixels) {
     PIXELFORGE_TRY ensureInit();
     if (width <= 0 || height <= 0 || channels < 1 || channels > 4) throw VError("raw: invalid width/height/channels");
@@ -1237,10 +1263,10 @@ Variant php_pixelforge_from_raw(String data, Int width, Int height, Int channels
     s->limitPixels = limitPixels;
     if (s->limitPixels > 0 && (long long) s->rw * s->rh > s->limitPixels) throw VError("Input image exceeds pixel limit");
     return newBox(s);
-    PIXELFORGE_CATCH({})
+    PIXELFORGE_CATCH(nullptr)
 }
 
-Variant php_pixelforge_create(Int width, Int height, Int channels, Float r, Float g, Float bl, Float a, String noise,
+ImageBox *php_pixelforge_create(Int width, Int height, Int channels, Float r, Float g, Float bl, Float a, String noise,
                          Float mean, Float sigma, Int limitPixels) {
     PIXELFORGE_TRY ensureInit();
     if (width <= 0 || height <= 0) throw VError("create(): width and height must be > 0");
@@ -1257,10 +1283,10 @@ Variant php_pixelforge_create(Int width, Int height, Int channels, Float r, Floa
     s->noiseMean = mean;
     s->noiseSigma = sigma;
     return newBox(s);
-    PIXELFORGE_CATCH({})
+    PIXELFORGE_CATCH(nullptr)
 }
 
-Variant php_pixelforge_text(String text, String font, String fontfile, Int width, Int height, String align, Bool justify,
+ImageBox *php_pixelforge_text(String text, String font, String fontfile, Int width, Int height, String align, Bool justify,
                        Int dpi, Bool rgba, Int spacing, String wrap, Int limitPixels) {
     PIXELFORGE_TRY ensureInit();
     auto s = std::make_shared<Source>();
@@ -1279,10 +1305,10 @@ Variant php_pixelforge_text(String text, String font, String fontfile, Int width
     s->wrap = lower(str(wrap));
     s->limitPixels = limitPixels;
     return newBox(s);
-    PIXELFORGE_CATCH({})
+    PIXELFORGE_CATCH(nullptr)
 }
 
-Variant php_pixelforge_join_new(Bool animated, Int across, Int shim, Float r, Float g, Float bl, Float a, String halign,
+ImageBox *php_pixelforge_join_new(Bool animated, Int across, Int shim, Float r, Float g, Float bl, Float a, String halign,
                            String valign, Int limitPixels) {
     PIXELFORGE_TRY ensureInit();
     auto s = std::make_shared<Source>();
@@ -1299,10 +1325,10 @@ Variant php_pixelforge_join_new(Bool animated, Int across, Int shim, Float r, Fl
     s->valign = al(str(valign));
     s->limitPixels = limitPixels;
     return newBox(s);
-    PIXELFORGE_CATCH({})
+    PIXELFORGE_CATCH(nullptr)
 }
 
-Bool php_pixelforge_join_add(Variant h, Variant input) {
+Bool php_pixelforge_join_add(ImageBox *h, ImageBox *input) {
     PIXELFORGE_TRY ImageBox *b = box(h);
     ImageBox *in = box(input);
     if (!b || !in) return false;
@@ -1312,16 +1338,15 @@ Bool php_pixelforge_join_add(Variant h, Variant input) {
     PIXELFORGE_CATCH(false)
 }
 
-Variant php_pixelforge_clone(Variant h) {
+ImageBox *php_pixelforge_clone(ImageBox *h) {
     PIXELFORGE_TRY ImageBox *b = box(h);
-    if (!b) return {};
-    auto c = new ImageBox(*b);
-    return {c};
-    PIXELFORGE_CATCH({})
+    if (!b) return nullptr;
+    return new ImageBox(*b);
+    PIXELFORGE_CATCH(nullptr)
 }
 
 // ================================================================= geometry
-Bool php_pixelforge_resize(Variant h, Int width, Int height, String fit, String position, Float r, Float g, Float bl, Float a,
+Bool php_pixelforge_resize(ImageBox *h, Int width, Int height, String fit, String position, Float r, Float g, Float bl, Float a,
                       Bool withoutEnlargement, Bool withoutReduction, String kernel, Bool fastShrinkOnLoad) {
     PIXELFORGE_TRY ImageBox *b = box(h);
     if (!b) return false;
@@ -1347,7 +1372,7 @@ Bool php_pixelforge_resize(Variant h, Int width, Int height, String fit, String 
     PIXELFORGE_CATCH(false)
 }
 
-Bool php_pixelforge_extract(Variant h, Int left, Int top, Int width, Int height) {
+Bool php_pixelforge_extract(ImageBox *h, Int left, Int top, Int width, Int height) {
     int l = (int) left, t = (int) top, w = (int) width, hh = (int) height;
     PIXELFORGE_STEP(h, generic([=](VImage img) {
                    if (l < 0 || t < 0 || w <= 0 || hh <= 0 || l + w > img.width() || t + hh > pageHeight(img))
@@ -1356,7 +1381,7 @@ Bool php_pixelforge_extract(Variant h, Int left, Int top, Int width, Int height)
                }))
 }
 
-Bool php_pixelforge_extend(Variant h, Int top, Int bottom, Int left, Int right, String with, Float r, Float g, Float bl,
+Bool php_pixelforge_extend(ImageBox *h, Int top, Int bottom, Int left, Int right, String with, Float r, Float g, Float bl,
                       Float a) {
     int t = (int) top, btm = (int) bottom, l = (int) left, rt = (int) right;
     std::string mode;
@@ -1377,7 +1402,7 @@ Bool php_pixelforge_extend(Variant h, Int top, Int bottom, Int left, Int right, 
                       mode == "repeat" || mode == "mirror"))
 }
 
-Bool php_pixelforge_trim(Variant h, Float threshold, Bool useBackground, Float r, Float g, Float bl, Bool lineArt) {
+Bool php_pixelforge_trim(ImageBox *h, Float threshold, Bool useBackground, Float r, Float g, Float bl, Bool lineArt) {
     double th = threshold;
     bool useBg = useBackground, la = lineArt;
     std::vector<double> bg{r, g, bl, 255};
@@ -1395,7 +1420,7 @@ Bool php_pixelforge_trim(Variant h, Float threshold, Bool useBackground, Float r
                       true))
 }
 
-Bool php_pixelforge_rotate(Variant h, Float angle, Float r, Float g, Float bl, Float a) {
+Bool php_pixelforge_rotate(ImageBox *h, Float angle, Float r, Float g, Float bl, Float a) {
     double ang = std::fmod(std::fmod(angle, 360.0) + 360.0, 360.0);
     std::vector<double> bg{r, g, bl, a};
     PIXELFORGE_STEP(h, generic(
@@ -1412,7 +1437,7 @@ Bool php_pixelforge_rotate(Variant h, Float angle, Float r, Float g, Float bl, F
                       ang != 0 && ang != 180))
 }
 
-Bool php_pixelforge_auto_orient(Variant h) {
+Bool php_pixelforge_auto_orient(ImageBox *h) {
     PIXELFORGE_TRY ImageBox *b = box(h);
     if (!b) return false;
     Step s = generic([](VImage img) { return img.autorot(); }, true);
@@ -1422,15 +1447,15 @@ Bool php_pixelforge_auto_orient(Variant h) {
     PIXELFORGE_CATCH(false)
 }
 
-Bool php_pixelforge_flip(Variant h) {
+Bool php_pixelforge_flip(ImageBox *h) {
     PIXELFORGE_STEP(h, generic([](VImage img) { return perPage(img, [](VImage f) { return f.flip(VIPS_DIRECTION_VERTICAL); }); }, true))
 }
 
-Bool php_pixelforge_flop(Variant h) {
+Bool php_pixelforge_flop(ImageBox *h) {
     PIXELFORGE_STEP(h, generic([](VImage img) { return img.flip(VIPS_DIRECTION_HORIZONTAL); }))
 }
 
-Bool php_pixelforge_affine(Variant h, Float a, Float b2, Float c, Float d, Float r, Float g, Float bl, Float al,
+Bool php_pixelforge_affine(ImageBox *h, Float a, Float b2, Float c, Float d, Float r, Float g, Float bl, Float al,
                       String interp, Float idx, Float idy, Float odx, Float ody) {
     std::vector<double> m{a, b2, c, d};
     std::vector<double> bg{r, g, bl, al};
@@ -1455,7 +1480,7 @@ Bool php_pixelforge_affine(Variant h, Float a, Float b2, Float c, Float d, Float
 }
 
 // ================================================================= operations
-Bool php_pixelforge_sharpen(Variant h, Float sigma, Float m1, Float m2, Float x1, Float y2, Float y3) {
+Bool php_pixelforge_sharpen(ImageBox *h, Float sigma, Float m1, Float m2, Float x1, Float y2, Float y3) {
     double s = sigma, a = m1, bb = m2, c = x1, d = y2, e = y3;
     PIXELFORGE_STEP(h, generic([=](VImage img) {
                    if (s <= 0) {
@@ -1478,12 +1503,12 @@ Bool php_pixelforge_sharpen(Variant h, Float sigma, Float m1, Float m2, Float x1
                }))
 }
 
-Bool php_pixelforge_median(Variant h, Int size) {
+Bool php_pixelforge_median(ImageBox *h, Int size) {
     int sz = (int) size;
     PIXELFORGE_STEP(h, generic([=](VImage img) { return img.median(sz); }))
 }
 
-Bool php_pixelforge_blur(Variant h, Float sigma, String precision, Float minAmplitude) {
+Bool php_pixelforge_blur(ImageBox *h, Float sigma, String precision, Float minAmplitude) {
     double s = sigma, ma = minAmplitude;
     std::string p;
     PIXELFORGE_STEP_PRE(h, p = oneOf(lower(str(precision)), {"integer", "float", "approximate"}, "blur precision"), generic([=](VImage img) {
@@ -1498,7 +1523,7 @@ Bool php_pixelforge_blur(Variant h, Float sigma, String precision, Float minAmpl
                }))
 }
 
-Bool php_pixelforge_flatten(Variant h, Float r, Float g, Float bl) {
+Bool php_pixelforge_flatten(ImageBox *h, Float r, Float g, Float bl) {
     std::vector<double> bg{r, g, bl, 255};
     PIXELFORGE_STEP(h, generic([=](VImage img) {
                    if (!img.has_alpha()) return img;
@@ -1508,7 +1533,7 @@ Bool php_pixelforge_flatten(Variant h, Float r, Float g, Float bl) {
                }))
 }
 
-Bool php_pixelforge_unflatten(Variant h) {
+Bool php_pixelforge_unflatten(ImageBox *h) {
     PIXELFORGE_STEP(h, generic([](VImage img) {
                    VImage base = removeAlpha(img);
                    double max = maxAlpha(base);
@@ -1519,7 +1544,7 @@ Bool php_pixelforge_unflatten(Variant h) {
                }))
 }
 
-Bool php_pixelforge_gamma(Variant h, Float gamma, Float gammaOut) {
+Bool php_pixelforge_gamma(ImageBox *h, Float gamma, Float gammaOut) {
     double gi = gamma, go = gammaOut;
     PIXELFORGE_STEP(h, generic([=](VImage img) {
                    return onColour(img, [&](VImage c) {
@@ -1530,7 +1555,7 @@ Bool php_pixelforge_gamma(Variant h, Float gamma, Float gammaOut) {
                }))
 }
 
-Bool php_pixelforge_negate(Variant h, Bool alpha) {
+Bool php_pixelforge_negate(ImageBox *h, Bool alpha) {
     bool al = alpha;
     PIXELFORGE_STEP(h, generic([=](VImage img) {
                    if (al || !img.has_alpha()) return castLike(img.invert(), img.format());
@@ -1538,7 +1563,7 @@ Bool php_pixelforge_negate(Variant h, Bool alpha) {
                }))
 }
 
-Bool php_pixelforge_normalise(Variant h, Float lowerPct, Float upperPct) {
+Bool php_pixelforge_normalise(ImageBox *h, Float lowerPct, Float upperPct) {
     double lo = lowerPct, hi = upperPct;
     PIXELFORGE_STEP(h, generic(
                       [=](VImage img) {
@@ -1564,12 +1589,12 @@ Bool php_pixelforge_normalise(Variant h, Float lowerPct, Float upperPct) {
                       true))
 }
 
-Bool php_pixelforge_clahe(Variant h, Int width, Int height, Int maxSlope) {
+Bool php_pixelforge_clahe(ImageBox *h, Int width, Int height, Int maxSlope) {
     int w = (int) width, hh = (int) height, ms = (int) maxSlope;
     PIXELFORGE_STEP(h, generic([=](VImage img) { return img.hist_local(w, hh, VImage::option()->set("max_slope", ms)); }))
 }
 
-Bool php_pixelforge_threshold(Variant h, Int threshold, Bool greyscale) {
+Bool php_pixelforge_threshold(ImageBox *h, Int threshold, Bool greyscale) {
     double t = (double) threshold;
     bool grey = greyscale;
     PIXELFORGE_STEP(h, generic([=](VImage img) {
@@ -1580,14 +1605,14 @@ Bool php_pixelforge_threshold(Variant h, Int threshold, Bool greyscale) {
                }))
 }
 
-Bool php_pixelforge_linear(Variant h, String a, String b2) {
+Bool php_pixelforge_linear(ImageBox *h, String a, String b2) {
     std::vector<double> va, vb;
     PIXELFORGE_STEP_PRE(h, (va = parseList(str(a)), vb = parseList(str(b2))), generic([=](VImage img) {
                    return onColour(img, [&](VImage c) { return castLike(c.linear(va, vb), c.format()); });
                }))
 }
 
-Bool php_pixelforge_modulate(Variant h, Float brightness, Float saturation, Float hue, Float lightness) {
+Bool php_pixelforge_modulate(ImageBox *h, Float brightness, Float saturation, Float hue, Float lightness) {
     double br = brightness, sa = saturation, hu = hue, li = lightness;
     PIXELFORGE_STEP(h, generic([=](VImage img) {
                    return onColour(img, [&](VImage c) {
@@ -1603,7 +1628,7 @@ Bool php_pixelforge_modulate(Variant h, Float brightness, Float saturation, Floa
                }))
 }
 
-Bool php_pixelforge_tint(Variant h, Float r, Float g, Float bl) {
+Bool php_pixelforge_tint(ImageBox *h, Float r, Float g, Float bl) {
     double tr = r, tg = g, tb = bl;
     PIXELFORGE_STEP(h, generic([=](VImage img) {
                    return onColour(img, [&](VImage c) {
@@ -1620,16 +1645,16 @@ Bool php_pixelforge_tint(Variant h, Float r, Float g, Float bl) {
                }))
 }
 
-Bool php_pixelforge_colourspace(Variant h, String space) {
+Bool php_pixelforge_colourspace(ImageBox *h, String space) {
     VipsInterpretation sp;
     PIXELFORGE_STEP_PRE(h, sp = parseSpace(str(space)), generic([=](VImage img) { return img.colourspace(sp); }))
 }
 
-Bool php_pixelforge_remove_alpha(Variant h) {
+Bool php_pixelforge_remove_alpha(ImageBox *h) {
     PIXELFORGE_STEP(h, generic([](VImage img) { return removeAlpha(img); }))
 }
 
-Bool php_pixelforge_ensure_alpha(Variant h, Float alpha) {
+Bool php_pixelforge_ensure_alpha(ImageBox *h, Float alpha) {
     double al = alpha;
     PIXELFORGE_STEP(h, generic([=](VImage img) {
                    if (img.has_alpha()) return img;
@@ -1637,7 +1662,7 @@ Bool php_pixelforge_ensure_alpha(Variant h, Float alpha) {
                }))
 }
 
-Bool php_pixelforge_extract_channel(Variant h, Int channel) {
+Bool php_pixelforge_extract_channel(ImageBox *h, Int channel) {
     int ch = (int) channel;
     PIXELFORGE_STEP(h, generic([=](VImage img) {
                    if (ch < 0 || ch >= img.bands()) throw VError("extractChannel(): channel out of range");
@@ -1646,7 +1671,7 @@ Bool php_pixelforge_extract_channel(Variant h, Int channel) {
                }))
 }
 
-Bool php_pixelforge_join_channel(Variant h, Variant other) {
+Bool php_pixelforge_join_channel(ImageBox *h, ImageBox *other) {
     PIXELFORGE_TRY ImageBox *b = box(h);
     ImageBox *o = box(other);
     if (!b || !o) return false;
@@ -1662,7 +1687,7 @@ Bool php_pixelforge_join_channel(Variant h, Variant other) {
     PIXELFORGE_CATCH(false)
 }
 
-Bool php_pixelforge_bandbool(Variant h, String op) {
+Bool php_pixelforge_bandbool(ImageBox *h, String op) {
     int o = 0;
     PIXELFORGE_STEP_PRE(h, o = enumFromNick(VIPS_TYPE_OPERATION_BOOLEAN, lower(str(op)), "boolean operation"), generic([=](VImage img) {
                    return img.bandbool((VipsOperationBoolean) o).copy(VImage::option()->set(
@@ -1670,7 +1695,7 @@ Bool php_pixelforge_bandbool(Variant h, String op) {
                }))
 }
 
-Bool php_pixelforge_boolean(Variant h, Variant other, String op) {
+Bool php_pixelforge_boolean(ImageBox *h, ImageBox *other, String op) {
     PIXELFORGE_TRY ImageBox *b = box(h);
     ImageBox *ob = box(other);
     if (!b || !ob) return false;
@@ -1684,7 +1709,7 @@ Bool php_pixelforge_boolean(Variant h, Variant other, String op) {
     PIXELFORGE_CATCH(false)
 }
 
-static Bool morph(Variant h, Int width, VipsOperationMorphology op) {
+static Bool morph(ImageBox *h, Int width, VipsOperationMorphology op) {
     int w = std::max(1, (int) width);
     PIXELFORGE_STEP(h, generic([=](VImage img) {
                    int n = 2 * w + 1;
@@ -1694,15 +1719,15 @@ static Bool morph(Variant h, Int width, VipsOperationMorphology op) {
                }))
 }
 
-Bool php_pixelforge_dilate(Variant h, Int width) {
+Bool php_pixelforge_dilate(ImageBox *h, Int width) {
     return morph(h, width, VIPS_OPERATION_MORPHOLOGY_DILATE);
 }
 
-Bool php_pixelforge_erode(Variant h, Int width) {
+Bool php_pixelforge_erode(ImageBox *h, Int width) {
     return morph(h, width, VIPS_OPERATION_MORPHOLOGY_ERODE);
 }
 
-Bool php_pixelforge_convolve(Variant h, Int width, Int height, String kernel, Float scale, Float offset) {
+Bool php_pixelforge_convolve(ImageBox *h, Int width, Int height, String kernel, Float scale, Float offset) {
     int w = (int) width, hh = (int) height;
     std::vector<double> k;
     double sc = scale, off = offset;
@@ -1722,7 +1747,7 @@ Bool php_pixelforge_convolve(Variant h, Int width, Int height, String kernel, Fl
                }))
 }
 
-Bool php_pixelforge_recomb(Variant h, String matrix) {
+Bool php_pixelforge_recomb(ImageBox *h, String matrix) {
     std::vector<double> m;
     int n = 0;
     PIXELFORGE_STEP_PRE(h, {
@@ -1736,7 +1761,7 @@ Bool php_pixelforge_recomb(Variant h, String matrix) {
                }))
 }
 
-Bool php_pixelforge_composite(Variant h, Variant overlay, String gravity, Int left, Int top, String blend, Bool tile,
+Bool php_pixelforge_composite(ImageBox *h, ImageBox *overlay, String gravity, Int left, Int top, String blend, Bool tile,
                          Bool premultiplied) {
     PIXELFORGE_TRY ImageBox *b = box(h);
     ImageBox *o = box(overlay);
@@ -1774,7 +1799,7 @@ Bool php_pixelforge_composite(Variant h, Variant overlay, String gravity, Int le
 }
 
 // ================================================================= output config
-Bool php_pixelforge_output(Variant h, String format, Int quality, Bool lossless, Int effort, Bool progressive, String chroma,
+Bool php_pixelforge_output(ImageBox *h, String format, Int quality, Bool lossless, Int effort, Bool progressive, String chroma,
                       Bool mozjpeg, Int compressionLevel, Bool palette, Int colours, Float dither,
                       Bool adaptiveFiltering, Int nearLossless, Bool smartSubsample, Int alphaQuality, Int bitdepth,
                       String compression, String predictor, Bool tile, Int tileWidth, Int tileHeight, Bool pyramid,
@@ -1823,7 +1848,7 @@ Bool php_pixelforge_output(Variant h, String format, Int quality, Bool lossless,
     PIXELFORGE_CATCH(false)
 }
 
-Bool php_pixelforge_tile(Variant h, Int size, Int overlap, Int angle, String layout, String container, String depth,
+Bool php_pixelforge_tile(ImageBox *h, Int size, Int overlap, Int angle, String layout, String container, String depth,
                     Bool skipBlanks, Bool centre, String basename, String id, Float r, Float g, Float bl, Float a) {
     PIXELFORGE_TRY ImageBox *b = box(h);
     if (!b) return false;
@@ -1845,7 +1870,7 @@ Bool php_pixelforge_tile(Variant h, Int size, Int overlap, Int angle, String lay
     PIXELFORGE_CATCH(false)
 }
 
-Bool php_pixelforge_keep(Variant h, Int flags) {
+Bool php_pixelforge_keep(ImageBox *h, Int flags) {
     PIXELFORGE_TRY ImageBox *b = box(h);
     if (!b) return false;
     b->keep = (int) flags;
@@ -1853,7 +1878,7 @@ Bool php_pixelforge_keep(Variant h, Int flags) {
     PIXELFORGE_CATCH(false)
 }
 
-Bool php_pixelforge_icc(Variant h, String profile) {
+Bool php_pixelforge_icc(ImageBox *h, String profile) {
     PIXELFORGE_TRY ImageBox *b = box(h);
     if (!b) return false;
     b->iccProfile = str(profile);
@@ -1861,7 +1886,7 @@ Bool php_pixelforge_icc(Variant h, String profile) {
     PIXELFORGE_CATCH(false)
 }
 
-Bool php_pixelforge_exif(Variant h, String flat, Bool merge) {
+Bool php_pixelforge_exif(ImageBox *h, String flat, Bool merge) {
     // flat = "IFD0\x1fCopyright\x1fvalue\x1e..." records
     PIXELFORGE_TRY ImageBox *b = box(h);
     if (!b) return false;
@@ -1884,7 +1909,7 @@ Bool php_pixelforge_exif(Variant h, String flat, Bool merge) {
     PIXELFORGE_CATCH(false)
 }
 
-Bool php_pixelforge_timeout(Variant h, Float seconds) {
+Bool php_pixelforge_timeout(ImageBox *h, Float seconds) {
     PIXELFORGE_TRY ImageBox *b = box(h);
     if (!b) return false;
     b->timeoutSeconds = seconds;
@@ -1893,7 +1918,7 @@ Bool php_pixelforge_timeout(Variant h, Float seconds) {
 }
 
 // ================================================================= sinks
-Array php_pixelforge_to_buffer(Variant h, String format) {
+Array php_pixelforge_to_buffer(ImageBox *h, String format) {
     TrimGuard trim;
     PIXELFORGE_TRY ImageBox *b = box(h);
     if (!b) return Array();
@@ -1901,7 +1926,7 @@ Array php_pixelforge_to_buffer(Variant h, String format) {
     PIXELFORGE_CATCH(Array())
 }
 
-Array php_pixelforge_to_file(Variant h, String path) {
+Array php_pixelforge_to_file(ImageBox *h, String path) {
     TrimGuard trim;
     PIXELFORGE_TRY ImageBox *b = box(h);
     if (!b) return Array();
@@ -1955,7 +1980,7 @@ static void setBlob(Array &m, const VImage &img, const char *field, const char *
     if (data && len) m.set(key, String((const char *) data, len));
 }
 
-Array php_pixelforge_metadata(Variant h) {
+Array php_pixelforge_metadata(ImageBox *h) {
     PIXELFORGE_TRY ImageBox *b = box(h);
     if (!b) return Array();
     const Source &s = *b->src;
@@ -2016,7 +2041,7 @@ Array php_pixelforge_metadata(Variant h) {
     PIXELFORGE_CATCH(Array())
 }
 
-Array php_pixelforge_stats(Variant h) {
+Array php_pixelforge_stats(ImageBox *h) {
     TrimGuard trim;
     PIXELFORGE_TRY ImageBox *b = box(h);
     if (!b) return Array();
@@ -2077,14 +2102,14 @@ Array php_pixelforge_stats(Variant h) {
 Bool php_pixelforge_concurrency(Int n) {
     PIXELFORGE_TRY ensureInit();
     g_userThreads = std::max(0, (int) n);
-    vips_concurrency_set(g_userThreads > 0 ? g_userThreads : g_maxThreads);
+    vips_concurrency_set(configuredThreads());
     return true;
     PIXELFORGE_CATCH(false)
 }
 
 Int php_pixelforge_get_concurrency() {
     PIXELFORGE_TRY ensureInit();
-    return g_userThreads > 0 ? g_userThreads : g_maxThreads;
+    return configuredThreads();
     PIXELFORGE_CATCH(0)
 }
 
@@ -2108,6 +2133,8 @@ Array php_pixelforge_versions() {
 /** heifsave can exist without an encoder plugin for a codec: probe by encoding a tiny image (cached). */
 static bool canEncodeHeif(VipsForeignHeifCompression compression) {
     static int cache[2] = {-1, -1};
+    static std::mutex lock;
+    std::lock_guard<std::mutex> guard(lock);
     int &c = cache[compression == VIPS_FOREIGN_HEIF_COMPRESSION_AV1 ? 0 : 1];
     if (c < 0) {
         c = 0;

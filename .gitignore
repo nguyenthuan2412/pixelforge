@@ -39,6 +39,8 @@ tests/*.out
 tests/*.php
 !tests/run.php
 !tests/bench.php
+!tests/zts-threads.php
+!tests/api-surface.php
 tests/*.sh
 # packaging / local
 /out/

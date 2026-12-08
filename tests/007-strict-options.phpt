@@ -20,6 +20,7 @@ $cases = [
     'heif compression'  => fn () => $img()->heif(['compression' => 'vp9']),
     'raw depth'         => fn () => Image::fromRaw(str_repeat("\0", 300), ['width' => 10, 'height' => 10, 'channels' => 3, 'depth' => 'int8']),
     'noise type'        => fn () => Image::create(['width' => 4, 'height' => 4, 'noise' => ['type' => 'perlin']]),
+    'noise without type'=> fn () => Image::create(['width' => 4, 'height' => 4, 'noise' => ['sigma' => 40]]),
     'input array'       => fn () => $img()->composite([['input' => ['url' => 'x']]]),
     'input type'        => fn () => $img()->composite([['input' => 42]]),
 ];
@@ -42,5 +43,6 @@ tiff predictor: rejected
 heif compression: rejected
 raw depth: rejected
 noise type: rejected
+noise without type: rejected
 input array: rejected
 input type: rejected

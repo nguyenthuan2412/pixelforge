@@ -120,3 +120,12 @@ jobs:
             | docker build -t pixelforge:zts-parallel -
           docker run --rm pixelforge:zts-parallel php /app/tests/zts-threads.php 16 60
 
+  frankenphp:
+    name: FrankenPHP (ZTS) · concurrent requests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -f tests/frankenphp/Dockerfile -t pixelforge:frankenphp .
+      - name: Every response matches the CLI, none is slow
+        run: tests/frankenphp/run.sh 5 600

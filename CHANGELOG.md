@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.0.0 — 2026-12-08
+
+First stable release. The PHP API is the same as 0.1.3 and is now covered by semantic versioning.
+
+- **Rewritten on the plain Zend API.** The PHP classes used to be PHP code compiled to C++ by TypePHP, with its
+  ~40,000-line PHPX runtime vendored in `deps/`. They are now ~1,100 lines of C++ in `src/php_pixelforge.cc`; the
+  libvips core is unchanged. A script (`tests/api-surface.php`) compared the two builds over ~150 calls: reflection,
+  output bytes, info arrays and exception messages are identical, except for the fixes below.
+- **Fewer build dependencies:** no more `libgmp` / `libmpfr`, no 64-bit / `__int128` requirement, no code generation.
+  Installing needs only libvips. The PECL package went from ~150 files to 22.
+- **PHP 8.1 to 8.6** (was 8.4 and 8.5). Ubuntu 24.04's own PHP 8.3 and libvips 8.15 work without a PPA.
+- **Thread-safe PHP (ZTS)** support, e.g. the official `php:8.6` and `php:*-zts` Docker images, FrankenPHP and ext-parallel.
+  0.1.3 did not load on ZTS (`undefined symbol: _tsrm_ls_cache`), and a ZTS build of the PHPX runtime corrupted the
+  heap as soon as a second PHP thread started. libvips initialisation runs once per process and internal caches are
+  locked. On ZTS the libvips thread count is fixed (`PixelForge::concurrency()` / `PIXELFORGE_CONCURRENCY`) instead of
+  chosen per image, because it is shared by every PHP thread. CI runs 16 PHP threads at once and checks every result
+  against a single thread.
+- Parameters follow PHP's normal type rules: `resize('200')` works without `strict_types` (it threw a `TypeError`), and
+  a non-array where an array is declared (`Image::create('x')`, `['create' => 'x']`) throws the usual `TypeError`.
+- `clone $image` makes an independent pipeline, like `$image->clone()` (it used to share the pipeline).
+- `Image::create()` with `noise` but no `type` throws instead of silently creating a plain canvas.
+- macOS: Homebrew's `pie` runs on its own PHP (`php@8.5`) while `brew install php` is now 8.6, so PIE installed
+  pixelforge into the wrong PHP. The README passes `--with-php-config` for the PHP you actually use.
+- README: `apt update` before installing, a note for machines with their own PHP build (GitHub Codespaces), and
+  troubleshooting for PIE's `Token (hidden):` prompt and for "installed but not present".
+- New test: lower `quality` gives smaller JPEG/WebP/AVIF/HEIF output, so a quality option that is ignored fails the
+  build.
+- CI: PHP 8.1 to 8.6 on Linux (system libvips and sharp's libvips), PHP 8.6 on macOS, ZTS on PHP 8.1 and 8.6.
+
 ## 0.1.3 — 2026-11-20
 
 Everything from the 0.1.2 review list, plus what the new checks found:

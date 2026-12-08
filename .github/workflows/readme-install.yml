@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     container: debian:trixie
     steps:
-      - run: apt-get update && apt-get install -y sudo curl ca-certificates php8.4-cli gawk
+      - run: apt-get update && apt-get install -y sudo curl ca-certificates php-cli gawk
         env:
           DEBIAN_FRONTEND: noninteractive
       - uses: actions/checkout@v5
@@ -32,21 +32,21 @@ jobs:
       - run: scripts/readme-block.sh "### Check it works" bash | bash -eux
 
   ubuntu:
-    name: Ubuntu 24.04 · ondrej PPA · PIE
+    name: Ubuntu 24.04 · stock PHP 8.3 · PIE (README "Ubuntu / Debian")
     runs-on: ubuntu-24.04
+    container: ubuntu:24.04
     steps:
+      - run: apt-get update && apt-get install -y sudo curl ca-certificates php-cli gawk
+        env:
+          DEBIAN_FRONTEND: noninteractive
       - uses: actions/checkout@v5
-      - name: PHP 8.4 from the PPA as the default php / php-config / phpize (the README's note for Ubuntu)
-        run: |
-          sudo add-apt-repository -y ppa:ondrej/php && sudo apt-get update
-          sudo apt-get install -y php8.4-cli php8.4-dev
-          for t in php php-config phpize; do sudo update-alternatives --set $t /usr/bin/${t}8.4; done
-          php -v
       - name: README steps
         run: |
-          # interactive users get a sudo password prompt from PIE; CI has no TTY, so run PIE itself with sudo
-          scripts/readme-block.sh "### Ubuntu / Debian" bash | sed -e 's/^pie install /sudo -E pie install --no-interaction /' -e 's/^pie repository/sudo -E pie repository/' -e 's/apt install /apt install -y /' > /tmp/steps.sh
+          scripts/readme-block.sh "### Ubuntu / Debian" bash | sed -e 's/pie install /pie install --no-interaction /' -e 's/apt install /apt install -y /' > /tmp/steps.sh
+          cat /tmp/steps.sh
           bash -euxo pipefail /tmp/steps.sh
+        env:
+          DEBIAN_FRONTEND: noninteractive
       - run: scripts/readme-block.sh "### Check it works" bash | bash -eux
 
   macos:
